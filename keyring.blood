@@ -1,0 +1,306 @@
+/// The keyring of a Linux desktop (GNOME Keyring, KWallet, KeePassXC...) through the Secret Service
+/// API 0.2, with the names that the Rust `keyring` crate gives.
+namespace credentials
+
+const SECRETS: str = "org.freedesktop.secrets"
+const SECRETS_PATH: str = "/org/freedesktop/secrets"
+const SERVICE_FACE: str = "org.freedesktop.Secret.Service"
+const COLLECTION_FACE: str = "org.freedesktop.Secret.Collection"
+const ITEM_FACE: str = "org.freedesktop.Secret.Item"
+const PROMPT_FACE: str = "org.freedesktop.Secret.Prompt"
+const ENCRYPTED: str = "dh-ietf1024-sha256-aes128-cbc-pkcs7"
+
+/// The connection to the service, once there is a session.
+struct Keyring {
+    bus: Bus
+    /// The unique name on the bus of the service that answers.
+    owner: str
+    session: str
+    /// For AES. Empty when the service only takes secrets as they are.
+    key: Vec<u8>
+}
+
+fn keyring_set(service: str, user: str, secret: str) needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Random } fails { CredentialError } {
+    if !(std.os.target() is .Linux) { fail nowhere() }
+    names_ok(service, user)?
+    try {
+        let fd = bus_socket()?
+        defer { let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        let k = Keyring.open(fd)?
+        let found = k.find(fd, service, user)?
+        if found is .Some(item) {
+            let body = std.bytes.Bytes.new()
+            k.put_secret(mut body, secret)?
+            let _ = k.bus.call(fd, SECRETS, item, ITEM_FACE, "SetSecret", "(oayays)", body.view_of())?
+        } else {
+            k.create(fd, service, user, secret)?
+        }
+    } catch { e => fail as_credential(e) }
+}
+
+fn keyring_get(service: str, user: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Random } fails { CredentialError } {
+    if !(std.os.target() is .Linux) { fail nowhere() }
+    names_ok(service, user)?
+    try {
+        let fd = bus_socket()?
+        defer { let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        let k = Keyring.open(fd)?
+        let found = k.find(fd, service, user)?
+        if found is .Some(item) { .Some(k.secret_of(fd, item)?) } else { .None }
+    } catch { e => fail as_credential(e) }
+}
+
+fn keyring_delete(service: str, user: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Random } fails { CredentialError } {
+    if !(std.os.target() is .Linux) { fail nowhere() }
+    names_ok(service, user)?
+    try {
+        let fd = bus_socket()?
+        defer { let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        let k = Keyring.open(fd)?
+        let found = k.find(fd, service, user)?
+        if found is .Some(item) {
+            let r = k.bus.call(fd, SECRETS, item, ITEM_FACE, "Delete", "", [])?.reader()
+            k.prompt(fd, r.path()?)?
+            true
+        } else {
+            false
+        }
+    } catch { e => fail as_credential(e) }
+}
+
+priv fn names_ok(service: str, user: str) fails { CredentialError } {
+    if service.contains("\0") || user.contains("\0") { fail CredentialError { code: 0, message: "the name contains a NUL" } }
+}
+
+priv fn as_credential(e: BusError) -> CredentialError {
+    let absent: bool = e.name == "org.freedesktop.DBus.Error.ServiceUnknown" || e.name == "org.freedesktop.DBus.Error.NameHasNoOwner" || e.name.starts_with("org.freedesktop.DBus.Error.Spawn")
+    CredentialError { code: 0, message: if absent { "no keyring is running in this session" } else { e.message.clone() } }
+}
+
+/// A session with the secrets encrypted on their way, or plain when the service can't.
+priv fn Keyring.open(fd: std.os.Fd) -> Keyring needs { std.sys.Net, std.sys.Random } fails { BusError } {
+    let k = Keyring { bus: Bus.open(fd)?, owner: "", session: "", key: Vec.new<u8>() }
+    let mine = random(128)?
+    let body = std.bytes.Bytes.new()
+    put_str(mut body, ENCRYPTED)
+    put_signature(mut body, "ay")
+    put_array(mut body, dh_public(mine.view_of())?.view_of(), 1)
+    let answer: Option<Message> = try {
+        .Some(k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "OpenSession", "sv", body.view_of())?)
+    } catch { e => {
+        if e.name != "org.freedesktop.DBus.Error.NotSupported" { fail e }
+        .None
+    } }
+    if answer is .Some(m) {
+        k.owner = m.sender.clone()
+        let r = m.reader()
+        if r.signature()? != "ay" { fail trouble("the keyring gave a wrong key") }
+        let theirs = r.bytes()?
+        k.session = r.path()?
+        k.key = dh_key(mine.view_of(), theirs.view_of())?
+    } else {
+        let plain = std.bytes.Bytes.new()
+        put_str(mut plain, "plain")
+        put_signature(mut plain, "s")
+        put_str(mut plain, "")
+        let m = k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "OpenSession", "sv", plain.view_of())?
+        k.owner = m.sender.clone()
+        let r = m.reader()
+        let kind = r.signature()?
+        let _ = r.skip(std.bytes.of_str(kind), 0, 0)?
+        k.session = r.path()?
+    }
+    if k.session == "/" { fail trouble("the keyring didn't open a session") }
+    k
+}
+
+/// The item of `user`, unlocked. As the `keyring` crate, it refuses to choose among several.
+priv fn Keyring.find(mut k: Keyring, fd: std.os.Fd, service: str, user: str) -> Option<str> needs { std.sys.Net } fails { BusError } {
+    let body = std.bytes.Bytes.new()
+    put_texts(mut body, [("service", service.clone()), ("username", user.clone())])
+    let r = k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "SearchItems", "a{ss}", body.view_of())?.reader()
+    let open = r.paths()?
+    let locked = r.paths()?
+    if open.len() + locked.len() > 1 { fail trouble("the keyring has several secrets with that name") }
+    if locked.len() == 1 {
+        k.unlock(fd, locked[0])?
+        return .Some(locked[0].clone())
+    }
+    if open.len() == 1 { .Some(open[0].clone()) } else { .None }
+}
+
+priv fn Keyring.unlock(mut k: Keyring, fd: std.os.Fd, path: str) needs { std.sys.Net } fails { BusError } {
+    let body = std.bytes.Bytes.new()
+    put_paths(mut body, [path.clone()])
+    let r = k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "Unlock", "ao", body.view_of())?.reader()
+    let _ = r.paths()?
+    k.prompt(fd, r.path()?)?
+}
+
+/// Lets the service ask the person what it needs, and waits. `/` means that it needs nothing.
+priv fn Keyring.prompt(mut k: Keyring, fd: std.os.Fd, path: str) needs { std.sys.Net } fails { BusError } {
+    if path == "/" { return }
+    for rule in [
+        "type='signal',sender='$SECRETS',interface='$PROMPT_FACE',member='Completed',path='$path'",
+        // To not wait for ever if the service ends.
+        "type='signal',sender='$BUS',interface='$BUS',member='NameOwnerChanged',arg0='$SECRETS'",
+    ] {
+        let body = std.bytes.Bytes.new()
+        put_str(mut body, rule)
+        let _ = k.bus.call(fd, BUS, BUS_PATH, BUS, "AddMatch", "s", body.view_of())?
+    }
+    let window = std.bytes.Bytes.new()
+    put_str(mut window, "")
+    let _ = k.bus.call(fd, SECRETS, path, PROMPT_FACE, "Prompt", "s", window.view_of())?
+    loop {
+        let m = k.bus.signal(fd)?
+        if m.sender == BUS && m.member == "NameOwnerChanged" { fail trouble("the keyring closed") }
+        if m.sender != k.owner || m.path != path || m.interface != PROMPT_FACE || m.member != "Completed" { continue }
+        let r = m.reader()
+        if r.flag()? { fail trouble("the keyring stays locked: the question was dismissed") }
+        return
+    }
+}
+
+/// A new item in the default collection, which is made if there is none.
+priv fn Keyring.create(mut k: Keyring, fd: std.os.Fd, service: str, user: str, secret: str) needs { std.sys.Net, std.sys.Random } fails { BusError } {
+    let place = k.default_collection(fd)?
+    if place == "/" {
+        let made = std.bytes.Bytes.new()
+        let items = std.bytes.Bytes.new()
+        put_str(mut items, "$COLLECTION_FACE.Label")
+        put_signature(mut items, "s")
+        put_str(mut items, "Default keyring")
+        put_array(mut made, items.view_of(), 8)
+        put_str(mut made, "default")
+        let r = k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "CreateCollection", "a{sv}s", made.view_of())?.reader()
+        let _ = r.path()?
+        k.prompt(fd, r.path()?)?
+        place = k.default_collection(fd)?
+        if place == "/" { fail trouble("the keyring has no place to save it") }
+    }
+    let ask = std.bytes.Bytes.new()
+    put_str(mut ask, COLLECTION_FACE)
+    put_str(mut ask, "Locked")
+    let r = k.bus.call(fd, SECRETS, place, "org.freedesktop.DBus.Properties", "Get", "ss", ask.view_of())?.reader()
+    if r.signature()? != "b" { fail trouble("the keyring gave a wrong answer") }
+    if r.flag()? { k.unlock(fd, place)? }
+
+    let items = std.bytes.Bytes.new()
+    put_str(mut items, "$ITEM_FACE.Label")
+    put_signature(mut items, "s")
+    put_str(mut items, "keyring:$user@$service")
+    pad(mut items, 8)
+    put_str(mut items, "$ITEM_FACE.Attributes")
+    put_signature(mut items, "a{ss}")
+    put_texts(mut items, [("service", service.clone()), ("username", user.clone())])
+    let body = std.bytes.Bytes.new()
+    put_array(mut body, items.view_of(), 8)
+    k.put_secret(mut body, secret)?
+    // Replace the one with the same attributes, if another program has just saved it.
+    put_u32(mut body, 1)
+    let made = k.bus.call(fd, SECRETS, place, COLLECTION_FACE, "CreateItem", "a{sv}(oayays)b", body.view_of())?.reader()
+    let _ = made.path()?
+    k.prompt(fd, made.path()?)?
+}
+
+priv fn Keyring.default_collection(mut k: Keyring, fd: std.os.Fd) -> str needs { std.sys.Net } fails { BusError } {
+    let body = std.bytes.Bytes.new()
+    put_str(mut body, "default")
+    let r = k.bus.call(fd, SECRETS, SECRETS_PATH, SERVICE_FACE, "ReadAlias", "s", body.view_of())?.reader()
+    r.path()?
+}
+
+/// The Secret structure, `(oayays)`.
+priv fn Keyring.put_secret(k: Keyring, mut out: std.bytes.Bytes, secret: str) needs { std.sys.Random } fails { BusError } {
+    let iv: Vec<u8> = if k.key.is_empty() { Vec.new<u8>() } else { random(16)? }
+    let value = if k.key.is_empty() { bytes_from(std.bytes.of_str(secret)) } else { sealed(k.key.view_of(), iv.view_of(), std.bytes.of_str(secret)) }
+    pad(mut out, 8)
+    put_str(mut out, k.session)
+    put_array(mut out, iv.view_of(), 1)
+    put_array(mut out, value.view_of(), 1)
+    put_str(mut out, "application/octet-stream")
+    value.zeroize()
+}
+
+priv fn Keyring.secret_of(mut k: Keyring, fd: std.os.Fd, item: str) -> str needs { std.sys.Net } fails { BusError } {
+    let body = std.bytes.Bytes.new()
+    put_str(mut body, k.session)
+    let r = k.bus.call(fd, SECRETS, item, ITEM_FACE, "GetSecret", "o", body.view_of())?.reader()
+    let session = r.path()?
+    let iv = r.bytes()?
+    let value = r.bytes()?
+    if session != k.session { fail trouble("the keyring gave a secret of another session") }
+    let clear = if k.key.is_empty() { bytes_from(value.view_of()) } else { opened(k.key.view_of(), iv.view_of(), value.view_of())? }
+    let list = Vec.with_capacity<u8>(clear.len())
+    for b in clear.view_of() { list.push(b) }
+    let text = utf8(list)
+    clear.zeroize()
+    if text is .Some(t) { return t }
+    fail trouble("what is saved is not text")
+}
+
+fn bytes_from(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    out
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { BusError } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail trouble("no random numbers (error $code)") }
+}
+
+/// The Second Oakley Group (RFC 2409, section 6.2). Its generator is 2.
+priv const PRIME: str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF"
+
+priv fn prime() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128)
+    for i in 0..128u64 { out.push((hex_digit(PRIME.byte(2 * i)) ?? 0) * 16 + (hex_digit(PRIME.byte(2 * i + 1)) ?? 0)) }
+    out
+}
+
+fn dh_public(mine: [u8]) -> Vec<u8> fails { BusError } { mod_pow([2u8], mine, prime().view_of())? }
+
+/// The AES key both sides get, by HKDF with SHA-256, no salt and no info.
+fn dh_key(mine: [u8], theirs: [u8]) -> Vec<u8> fails { BusError } {
+    let from: u64 = 0
+    while from < theirs.len() && theirs[from] == 0 { from += 1 }
+    let key: [u8] = theirs[from..theirs.len()]
+    let p = prime()
+    // 0, 1 and p - 1 would make the result known to anyone; `mod_pow` refuses p and above.
+    let last = p.clone()
+    last[127] -= 1
+    if key.len() == 0 || (key.len() == 1 && key[0] == 1) || key == last.view_of() { fail trouble("the keyring gave a wrong key") }
+    let shared = mod_pow(key, mine, p.view_of())?
+    let prk = std.crypto.hkdf_sha256_extract([], shared.view_of())
+    let out: [u8; 16] = [0u8; 16]
+    try { std.crypto.hkdf_sha256_expand_into(prk, [], mut out)? } catch { _ => fail trouble("no key could be made") }
+    let list = Vec.with_capacity<u8>(16)
+    for b in out { list.push(b) }
+    list
+}
+
+/// AES-128-CBC with the padding of PKCS#7.
+fn sealed(key: [u8], iv: [u8], clear: [u8]) -> std.bytes.Bytes {
+    let out = bytes_from(clear)
+    let more: u64 = 16 - clear.len() % 16
+    for _ in 0..more { out.push_byte(more.to_u8()) }
+    let size: u64 = out.len()
+    aes_cbc_seal(key, iv, mut out.slice_mut(0, size))
+    out
+}
+
+fn opened(key: [u8], iv: [u8], data: [u8]) -> std.bytes.Bytes fails { BusError } {
+    if iv.len() != 16 || data.len() == 0 || data.len() % 16 != 0 { fail trouble("the keyring gave a secret that can't be read") }
+    let all = bytes_from(data)
+    let size: u64 = data.len()
+    aes_cbc_open(key, iv, mut all.slice_mut(0, size))
+    let more: u64 = all.view_of()[size - 1].to_u64()
+    let good: bool = more >= 1 && more <= 16
+    if good { for i in size - more..size { if all.view_of()[i].to_u64() != more { good = false } } }
+    let out = std.bytes.Bytes.new()
+    if good { out.push_bytes(all.view_of()[0..size - more]) }
+    all.zeroize()
+    if !good { fail trouble("the keyring gave a secret that can't be read") }
+    out
+}

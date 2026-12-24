@@ -1,0 +1,22 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood and a keyring
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood-0.0.19-linux-x86_64.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf blood-0.0.19-linux-x86_64.tar.gz -C "$RUNNER_TEMP/blood"
+          rm blood-0.0.19-linux-x86_64.tar.gz
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -qy gnome-keyring dbus
+      - name: Test
+        run: |
+          dbus-run-session -- sh -c 'printf test | gnome-keyring-daemon --unlock --components=secrets > /dev/null && blood test'

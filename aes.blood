@@ -1,0 +1,172 @@
+/// AES-128 in CBC mode (FIPS 197, NIST SP 800-38A), which `std.crypto` keeps to itself. The S-box is
+/// computed, not looked up, so no memory access depends on the key or the data.
+namespace credentials
+
+/// Eight bits of 64 bytes at a time: bit `i` of every byte is in word `i`.
+priv struct Planes { b: [u64; 8] }
+
+/// The S-box over 64 bytes at once: the inverse, then the affine map.
+priv fn sub_planes(x: Planes) -> Planes {
+    let inv = invert(x)
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 {
+        out.b[i] = inv.b[i] ^ inv.b[(i + 4) % 8] ^ inv.b[(i + 5) % 8] ^ inv.b[(i + 6) % 8] ^ inv.b[(i + 7) % 8]
+    }
+    for i in [0u64, 1u64, 5u64, 6u64] { out.b[i] = ~out.b[i] }
+    out
+}
+
+/// The S-box the other way: the affine map undone, then the inverse.
+priv fn unsub_planes(s: Planes) -> Planes {
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 { out.b[i] = s.b[(i + 2) % 8] ^ s.b[(i + 5) % 8] ^ s.b[(i + 7) % 8] }
+    for i in [0u64, 2u64] { out.b[i] = ~out.b[i] }
+    invert(out)
+}
+
+/// The inverse in GF(2^8), as x^254.
+priv fn invert(x: Planes) -> Planes {
+    let x2 = square(x)
+    let x3 = times(x2, x)
+    let x12 = square(square(x3))
+    let x15 = times(x12, x3)
+    let x240 = square(square(square(square(x15))))
+    times(times(x240, x12), x2)
+}
+
+/// The product in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
+priv fn times(p: Planes, q: Planes) -> Planes {
+    let w: [u64; 15] = [0u64; 15]
+    for i in 0..8u64 {
+        for j in 0..8u64 { w[i + j] = w[i + j] ^ (p.b[i] & q.b[j]) }
+    }
+    reduce(w)
+}
+
+priv fn square(p: Planes) -> Planes {
+    let w: [u64; 15] = [0u64; 15]
+    for i in 0..8u64 { w[2 * i] = p.b[i] }
+    reduce(w)
+}
+
+priv fn reduce(w: [u64; 15]) -> Planes {
+    let r: [u64; 15] = w
+    for n in 0..7u64 {
+        let i: u64 = 14 - n
+        for d in [8u64, 7u64, 5u64, 4u64] { r[i - d] = r[i - d] ^ r[i] }
+    }
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 { out.b[i] = r[i] }
+    out
+}
+
+/// Replaces each of the first `n` (64 at most) bytes with its S-box value.
+priv fn sub_bytes(mut s: [u8], n: u64) { through_box(mut s, n, false) }
+
+priv fn through_box(mut s: [u8], n: u64, back: bool) {
+    let p = Planes { b: [0u64; 8] }
+    for at in 0..n {
+        for i in 0..8u64 { p.b[i] = p.b[i] | (((s[at] >> i.to_u8()) & 1).to_u64() << at) }
+    }
+    let q = if back { unsub_planes(p) } else { sub_planes(p) }
+    for at in 0..n {
+        let v: u8 = 0
+        for i in 0..8u64 { v = v | (((q.b[i] >> at) & 1).to_u8() << i.to_u8()) }
+        s[at] = v
+    }
+}
+
+priv fn double(b: u8) -> u8 {
+    let carry: u8 = 0u8.wrapping_sub(b >> 7) & 0x1B
+    ((b & 0x7F) << 1) ^ carry
+}
+
+/// The round keys and how many rounds there are (FIPS 197, section 5.2).
+priv fn expand(key: [u8]) -> ([u8; 240], u64) {
+    let words: u64 = key.len() / 4
+    let rounds: u64 = words + 6
+    let w: [u8; 240] = [0u8; 240]
+    for i in 0..key.len() { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in words..4 * (rounds + 1) {
+        let t: [u8; 4] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % words == 0 {
+            t = [t[1], t[2], t[3], t[0]]
+            sub_bytes(mut t, 4)
+            t[0] = t[0] ^ rcon
+            rcon = double(rcon)
+        } else if words == 8 && i % words == 4 {
+            sub_bytes(mut t, 4)
+        }
+        for k in 0..4u64 { w[4 * i + k] = w[4 * (i - words) + k] ^ t[k] }
+    }
+    (w, rounds)
+}
+
+/// Encrypts AES-CBC in place. `data` is whole blocks.
+fn aes_cbc_seal(key: [u8], iv: [u8], mut data: [u8]) requires key.len() == 16 && iv.len() == 16 && data.len() % 16 == 0 {
+    let (w, rounds) = expand(key)
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { s[i] = iv[i] }
+    for block in 0..data.len() / 16 {
+        for i in 0..16u64 { s[i] = s[i] ^ data[16 * block + i] ^ w[i] }
+        for round in 1..rounds + 1 {
+            sub_bytes(mut s, 16)
+            let t: [u8; 16] = [0u8; 16]
+            for col in 0..4u64 {
+                // ShiftRows takes row r from the column r to the right.
+                let a: [u8; 4] = [0u8; 4]
+                for r in 0..4u64 { a[r] = s[4 * ((col + r) % 4) + r] }
+                for r in 0..4u64 {
+                    let mixed: u8 = if round == rounds {
+                        a[r]
+                    } else {
+                        double(a[r]) ^ double(a[(r + 1) % 4]) ^ a[(r + 1) % 4] ^ a[(r + 2) % 4] ^ a[(r + 3) % 4]
+                    }
+                    t[4 * col + r] = mixed ^ w[16 * round + 4 * col + r]
+                }
+            }
+            s = t
+        }
+        for i in 0..16u64 { data[16 * block + i] = s[i] }
+    }
+}
+
+/// Decrypts AES-CBC in place. `data` is whole blocks.
+fn aes_cbc_open(key: [u8], iv: [u8], mut data: [u8]) requires key.len() == 16 && iv.len() == 16 && data.len() % 16 == 0 {
+    let (w, rounds) = expand(key)
+    let before: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { before[i] = iv[i] }
+    for block in 0..data.len() / 16 {
+        let s: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { s[i] = data[16 * block + i] ^ w[16 * rounds + i] }
+        for n in 0..rounds {
+            let round: u64 = rounds - 1 - n
+            let t: [u8; 16] = [0u8; 16]
+            for col in 0..4u64 {
+                for r in 0..4u64 { t[4 * ((col + r) % 4) + r] = s[4 * col + r] }
+            }
+            through_box(mut t, 16, true)
+            for i in 0..16u64 { t[i] = t[i] ^ w[16 * round + i] }
+            if round > 0 {
+                for col in 0..4u64 {
+                    // 14, 11, 13 and 9 in GF(2^8), from doublings.
+                    let a: [u8; 4] = [t[4 * col], t[4 * col + 1], t[4 * col + 2], t[4 * col + 3]]
+                    let sum: u8 = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    let nine: u8 = double(double(double(sum))) ^ sum
+                    for r in 0..4u64 {
+                        let near: u8 = double(a[r] ^ a[(r + 1) % 4])
+                        let far: u8 = double(double(a[r] ^ a[(r + 2) % 4]))
+                        t[4 * col + r] = nine ^ a[r] ^ near ^ far
+                    }
+                }
+            }
+            s = t
+        }
+        for i in 0..16u64 {
+            let c: u8 = data[16 * block + i]
+            data[16 * block + i] = s[i] ^ before[i]
+            before[i] = c
+        }
+    }
+}

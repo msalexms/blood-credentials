@@ -1,0 +1,131 @@
+namespace credentials
+
+priv fn from_hex(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..text.len() / 2 { out.push((hex_digit(text.byte(2 * i)) ?? 0) * 16 + (hex_digit(text.byte(2 * i + 1)) ?? 0)) }
+    out
+}
+
+priv fn to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in data { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+// The bytes of these two messages were made with the Python library jeepney.
+priv const SEARCH: str = "6c01000137000000050000009300000001016f00180000002f6f72672f667265656465736b746f702f736563726574730000000000000000020173001e0000006f72672e667265656465736b746f702e5365637265742e536572766963650000030173000b0000005365617263684974656d73000000000006017300170000006f72672e667265656465736b746f702e73656372657473000801670005617b73737d0000000000002f0000000000000007000000736572766963650001000000780000000000000008000000757365726e616d650000000002000000616200"
+priv const ANSWER: str = "42020001000000680000000900000028050175000000000707017300000000043a312e3500000000080167000a616f616f76617b73767d0000000009000000042f612f620000000000000000042879782900000000000000010000000000000000000000000000020000003000000000000000016b0002617300000000000006000000017a000000000000016e00017400000000000000000000000000000009"
+
+test "a call has the bytes another implementation gives it" {
+    let body = std.bytes.Bytes.new()
+    put_texts(mut body, [("service", "x"), ("username", "ab")])
+    let m = Message { kind: CALL, serial: 5, path: "/org/freedesktop/secrets", interface: "org.freedesktop.Secret.Service", member: "SearchItems", destination: "org.freedesktop.secrets", signature: "a{ss}" }
+    for b in body.view_of() { m.body.push(b) }
+    assert to_hex(m.encode().view_of()) == SEARCH
+    let back = decode(from_hex(SEARCH).view_of())?
+    let .Some(found) = back else {
+        assert false
+        return
+    }
+    let (read, size) = found
+    assert size == SEARCH.len() / 2 && read.member == "SearchItems" && read.serial == 5 && read.body == m.body
+}
+
+test "a big-endian answer is read, also what isn't needed" {
+    let bytes = from_hex(ANSWER)
+    let back = decode(bytes.view_of())?
+    let .Some(found) = back else {
+        assert false
+        return
+    }
+    let (m, size) = found
+    assert size == bytes.len() && m.kind == RETURN && m.reply_to == 7 && m.sender == ":1.5" && m.signature == "aoaova{sv}"
+    let r = m.reader()
+    let open = r.paths()?
+    assert open.len() == 1 && open[0] == "/a/b"
+    assert r.paths()?.is_empty()
+    let kinds: [u8] = std.bytes.of_str(m.signature)
+    assert r.skip(kinds, 4, 0)? == 5
+    assert r.skip(kinds, 5, 0)? == kinds.len()
+    assert r.at == m.body.len()
+}
+
+test "a message is waited for until it is whole, and a broken one is refused" {
+    let bytes = from_hex(ANSWER)
+    for n in 0..bytes.len() { assert decode(bytes.view_of()[0..n])?.is_none() }
+    // Whatever a byte is changed to, it is read or refused, never more.
+    for at in 0..bytes.len() {
+        for change in [1u8, 128u8, 255u8] {
+            let bad = bytes.clone()
+            bad[at] = bad[at] ^ change
+            let _ = try {
+                if decode(bad.view_of())? is .Some(found) {
+                    let (m, _) = found
+                    let r = m.reader()
+                    let kinds: [u8] = std.bytes.of_str(m.signature)
+                    let i: u64 = 0
+                    while i < kinds.len() { i = r.skip(kinds, i, 0)? }
+                }
+                true
+            } catch { _ => false }
+        }
+    }
+    let version = bytes.clone()
+    version[3] = 2
+    let refused: bool = try { let _ = decode(version.view_of())?; false } catch { _ => true }
+    assert refused
+}
+
+test "object paths" {
+    for good in ["/", "/a", "/org/x_1/Z9"] { assert is_path(good) }
+    for bad in ["", "a", "/a/", "//", "/a//b", "/a-b", "/a'b"] { assert !is_path(bad) }
+}
+
+test "bus addresses" {
+    let paths = socket_paths("tcp:host=h,port=1;unix:path=/run/user/1000/bus,guid=00ff;unix:abstract=/tmp/x;unix:path=/tmp/a%20%2c%C3%B1;unix:path=/bad%2")
+    assert paths.len() == 2 && paths[0] == "/run/user/1000/bus" && paths[1] == "/tmp/a ,ñ"
+    assert socket_paths("").is_empty() && socket_paths("autolaunch:").is_empty()
+}
+
+test "AES-128-CBC of NIST SP 800-38A, F.2.1" {
+    let key = from_hex("2b7e151628aed2a6abf7158809cf4f3c")
+    let iv = from_hex("000102030405060708090a0b0c0d0e0f")
+    let clear = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let data = bytes_from(from_hex(clear).view_of())
+    aes_cbc_seal(key.view_of(), iv.view_of(), mut data.slice_mut(0, 64))
+    assert to_hex(data.view_of()) == "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7"
+    aes_cbc_open(key.view_of(), iv.view_of(), mut data.slice_mut(0, 64))
+    assert to_hex(data.view_of()) == clear
+}
+
+test "secrets of any size are encrypted and come back" {
+    let key = from_hex("2b7e151628aed2a6abf7158809cf4f3c")
+    let iv = from_hex("000102030405060708090a0b0c0d0e0f")
+    for n in 0..50u64 {
+        let text = "x".repeat(n)
+        let data = sealed(key.view_of(), iv.view_of(), std.bytes.of_str(text))
+        assert data.len() == (n / 16 + 1) * 16
+        assert opened(key.view_of(), iv.view_of(), data.view_of())?.view_of() == std.bytes.of_str(text)
+        let wrong = from_hex("00000000000000000000000000000000")
+        let same: bool = try { opened(wrong.view_of(), iv.view_of(), data.view_of())?.view_of() == std.bytes.of_str(text) } catch { _ => false }
+        assert !same
+    }
+}
+
+test "both sides get the key that Python gets" {
+    let a = Vec.new<u8>()
+    let b = Vec.new<u8>()
+    for i in 0..128u64 {
+        a.push((i + 1).to_u8())
+        b.push(((i * 7 + 3) % 256).to_u8())
+    }
+    let key = dh_key(a.view_of(), dh_public(b.view_of())?.view_of())?
+    assert to_hex(key.view_of()) == "d3f57bcf025af223fe1dcb0b005ab0b1"
+    assert dh_key(b.view_of(), dh_public(a.view_of())?.view_of())? == key
+    let ones = from_hex("ff".repeat(128))
+    let nearly = from_hex("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFE")
+    for bad in [Vec.new<u8>(), from_hex("0000"), from_hex("0001"), ones, nearly] {
+        let refused: bool = try { let _ = dh_key(a.view_of(), bad.view_of())?; false } catch { _ => true }
+        assert refused
+    }
+}

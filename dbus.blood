@@ -1,0 +1,529 @@
+/// A client of the D-Bus session bus (D-Bus Specification 0.4x): addresses, authentication and
+/// messages. It covers what calling methods and waiting for signals takes.
+namespace credentials
+
+/// What went wrong: the error `name` that came from the bus, or nothing when it is ours.
+struct BusError {
+    name: str
+    message: str
+}
+
+fn trouble(message: str) -> BusError { BusError { name: "", message: message.clone() } }
+
+const BUS: str = "org.freedesktop.DBus"
+const BUS_PATH: str = "/org/freedesktop/DBus"
+
+const CALL: u8 = 1
+const RETURN: u8 = 2
+const FAILURE: u8 = 3
+const SIGNAL: u8 = 4
+
+/// The longest array and message that may be sent or accepted.
+const MAX_ARRAY: u64 = 67108864
+const MAX_MESSAGE: u64 = 134217728
+
+struct Message {
+    kind: u8
+    /// 1 when the caller wants no answer.
+    flags: u8 = 0
+    serial: u32 = 0
+    /// The serial of the call this answers, or 0.
+    reply_to: u32 = 0
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    error: str = ""
+    destination: str = ""
+    sender: str = ""
+    signature: str = ""
+    /// Numbers in `body` have their highest byte first.
+    big: bool = false
+    body: Vec<u8> = Vec.new<u8>()
+}
+
+// Writing. A value is aligned from the start of the message, and the body starts at a multiple of
+// 8, so each piece can be made on its own from 0.
+
+fn pad(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+fn put_u32(mut out: std.bytes.Bytes, n: u32) {
+    pad(mut out, 4)
+    out.push_u32_le(n)
+}
+
+/// A string or an object path.
+fn put_str(mut out: std.bytes.Bytes, text: str) {
+    put_u32(mut out, text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+    out.push_byte(0)
+}
+
+fn put_signature(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(text.len().to_u8())
+    out.push_bytes(std.bytes.of_str(text))
+    out.push_byte(0)
+}
+
+/// An array whose elements, aligned to `align`, are already written in `items`.
+fn put_array(mut out: std.bytes.Bytes, items: [u8], align: u64) {
+    put_u32(mut out, items.len().to_u32())
+    pad(mut out, align)
+    out.push_bytes(items)
+}
+
+fn put_paths(mut out: std.bytes.Bytes, paths: [str]) {
+    let items = std.bytes.Bytes.new()
+    for p in paths { put_str(mut items, p) }
+    put_array(mut out, items.view_of(), 4)
+}
+
+/// `a{ss}`.
+fn put_texts(mut out: std.bytes.Bytes, pairs: [(str, str)]) {
+    let items = std.bytes.Bytes.new()
+    for (key, value) in pairs {
+        pad(mut items, 8)
+        put_str(mut items, key)
+        put_str(mut items, value)
+    }
+    put_array(mut out, items.view_of(), 8)
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, code: u8, kind: str, value: str) {
+    if value.is_empty() { return }
+    pad(mut out, 8)
+    out.push_byte(code)
+    put_signature(mut out, kind)
+    if kind == "g" { put_signature(mut out, value) } else { put_str(mut out, value) }
+}
+
+fn Message.encode(m: Message) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    put_field(mut fields, 1, "o", m.path)
+    put_field(mut fields, 2, "s", m.interface)
+    put_field(mut fields, 3, "s", m.member)
+    put_field(mut fields, 4, "s", m.error)
+    if m.reply_to != 0 {
+        pad(mut fields, 8)
+        fields.push_byte(5)
+        put_signature(mut fields, "u")
+        put_u32(mut fields, m.reply_to)
+    }
+    put_field(mut fields, 6, "s", m.destination)
+    put_field(mut fields, 8, "g", m.signature)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([108u8, m.kind, m.flags, 1u8])
+    out.push_u32_le(m.body.len().to_u32())
+    out.push_u32_le(m.serial)
+    put_array(mut out, fields.view_of(), 8)
+    pad(mut out, 8)
+    out.push_bytes(m.body.view_of())
+    out
+}
+
+/// Reads values one after another. What breaks the format is refused.
+struct Reader {
+    data: Vec<u8>
+    at: u64
+    big: bool
+}
+
+fn Message.reader(m: Message) -> Reader { Reader { data: m.body.clone(), at: 0, big: m.big } }
+
+priv fn Reader.need(r: Reader, n: u64) fails { BusError } {
+    if n > r.data.len() - r.at { fail trouble("a message of the bus is cut short") }
+}
+
+fn Reader.align(mut r: Reader, to: u64) fails { BusError } {
+    while r.at % to != 0 {
+        r.need(1)?
+        if r.data[r.at] != 0 { fail trouble("a message of the bus is badly aligned") }
+        r.at += 1
+    }
+}
+
+fn Reader.byte(mut r: Reader) -> u8 fails { BusError } {
+    r.need(1)?
+    r.at += 1
+    r.data[r.at - 1]
+}
+
+fn Reader.number(mut r: Reader) -> u32 fails { BusError } {
+    r.align(4)?
+    r.need(4)?
+    let n: u32 = 0
+    for i in 0..4u64 {
+        let shift: u32 = if r.big { 24 - 8 * i.to_u32() } else { 8 * i.to_u32() }
+        n = n | (r.data[r.at + i].to_u32() << shift)
+    }
+    r.at += 4
+    n
+}
+
+fn Reader.flag(mut r: Reader) -> bool fails { BusError } {
+    let n = r.number()?
+    if n > 1 { fail trouble("a message of the bus has a wrong value") }
+    n == 1
+}
+
+priv fn Reader.text_of(mut r: Reader, size: u64) -> str fails { BusError } {
+    r.need(size + 1)?
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        if r.data[r.at + i] == 0 { fail trouble("a text of the bus has a NUL inside") }
+        bytes.push(r.data[r.at + i])
+    }
+    if r.data[r.at + size] != 0 { fail trouble("a text of the bus doesn't end") }
+    r.at += size + 1
+    let .Some(text) = utf8(bytes) else { fail trouble("a text of the bus is not UTF-8") }
+    text
+}
+
+fn Reader.text(mut r: Reader) -> str fails { BusError } {
+    let size = r.number()?
+    r.text_of(size.to_u64())?
+}
+
+fn Reader.path(mut r: Reader) -> str fails { BusError } {
+    let p = r.text()?
+    if !is_path(p) { fail trouble("the bus gave a wrong object path") }
+    p
+}
+
+fn Reader.signature(mut r: Reader) -> str fails { BusError } {
+    let size = r.byte()?
+    r.text_of(size.to_u64())?
+}
+
+/// The size in bytes of an array whose elements are aligned to `align`, ready to read the first.
+fn Reader.array(mut r: Reader, align: u64) -> u64 fails { BusError } {
+    let size: u64 = r.number()?.to_u64()
+    if size > MAX_ARRAY { fail trouble("an array of the bus is too long") }
+    r.align(align)?
+    r.need(size)?
+    size
+}
+
+fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { BusError } {
+    let size = r.array(1)?
+    let out = Vec.with_capacity<u8>(size)
+    for i in 0..size { out.push(r.data[r.at + i]) }
+    r.at += size
+    out
+}
+
+fn Reader.paths(mut r: Reader) -> Vec<str> fails { BusError } {
+    let size = r.array(4)?
+    let end: u64 = r.at + size
+    let out = Vec.new<str>()
+    while r.at < end { out.push(r.path()?) }
+    if r.at != end { fail trouble("an array of the bus has a wrong size") }
+    out
+}
+
+/// `/`, or names of letters, digits and `_` after each `/`.
+fn is_path(p: str) -> bool {
+    if p == "/" { return true }
+    if !p.starts_with("/") || p.ends_with("/") { return false }
+    let before: u8 = 0
+    for b in std.bytes.of_str(p) {
+        let name: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !name && (b != 47 || before == 47) { return false }
+        before = b
+    }
+    true
+}
+
+priv fn align_of(code: u8) -> u64 {
+    match code {
+        // y g v
+        121 | 103 | 118 => 1,
+        // n q
+        110 | 113 => 2,
+        // x t d ( {
+        120 | 116 | 100 | 40 | 123 => 8,
+        _ => 4,
+    }
+}
+
+/// Where the complete type that starts at `at` ends.
+priv fn type_end(kind: [u8], at: u64, depth: u64) -> u64 fails { BusError } {
+    if at >= kind.len() || depth > 64 { fail trouble("the bus gave a wrong signature") }
+    let c: u8 = kind[at]
+    if c == 97 { return type_end(kind, at + 1, depth + 1)? }
+    if c != 40 && c != 123 { return at + 1 }
+    let close: u8 = if c == 40 { 41 } else { 125 }
+    let i: u64 = at + 1
+    while i < kind.len() && kind[i] != close { i = type_end(kind, i, depth + 1)? }
+    if i >= kind.len() || i == at + 1 { fail trouble("the bus gave a wrong signature") }
+    i + 1
+}
+
+/// Goes past the value whose type starts at `at` in `kind`, and gives where that type ends.
+fn Reader.skip(mut r: Reader, kind: [u8], at: u64, depth: u64) -> u64 fails { BusError } {
+    let end = type_end(kind, at, depth)?
+    let c: u8 = kind[at]
+    r.align(align_of(c))?
+    match c {
+        // y
+        121 => { let _ = r.byte()? },
+        // b
+        98 => { let _ = r.flag()? },
+        // n q i u h x t d
+        110 | 113 | 105 | 117 | 104 | 120 | 116 | 100 => {
+            let size: u64 = if c == 105 || c == 117 || c == 104 { 4 } else { align_of(c) }
+            r.need(size)?
+            r.at += size
+        },
+        // s
+        115 => { let _ = r.text()? },
+        // o
+        111 => { let _ = r.path()? },
+        // g
+        103 => { let _ = r.signature()? },
+        // v
+        118 => {
+            let inside = r.signature()?
+            let one: [u8] = std.bytes.of_str(inside)
+            if r.skip(one, 0, depth + 1)? != one.len() { fail trouble("the bus gave a wrong signature") }
+        },
+        // a
+        97 => {
+            let size = r.array(align_of(kind[at + 1]))?
+            let stop: u64 = r.at + size
+            while r.at < stop { let _ = r.skip(kind, at + 1, depth + 1)? }
+            if r.at != stop { fail trouble("an array of the bus has a wrong size") }
+        },
+        // ( {
+        40 | 123 => {
+            let i: u64 = at + 1
+            while i < end - 1 { i = r.skip(kind, i, depth + 1)? }
+        },
+        _ => fail trouble("the bus gave a wrong signature"),
+    }
+    end
+}
+
+/// The first message in `data` and how many bytes it takes; nothing while it isn't whole.
+fn decode(data: [u8]) -> Option<(Message, u64)> fails { BusError } {
+    if data.len() < 16 { return .None }
+    if data[0] != 108 && data[0] != 66 { fail trouble("the bus doesn't speak D-Bus") }
+    if data[3] != 1 { fail trouble("the bus speaks another version of D-Bus") }
+    let head = Vec.with_capacity<u8>(16)
+    for i in 0..16u64 { head.push(data[i]) }
+    let r = Reader { data: head, at: 4, big: data[0] == 66 }
+    let body: u64 = r.number()?.to_u64()
+    let serial = r.number()?
+    let fields: u64 = r.number()?.to_u64()
+    if fields > MAX_ARRAY || body > MAX_MESSAGE { fail trouble("a message of the bus is too long") }
+    let start: u64 = (16 + fields + 7) / 8 * 8
+    if start + body > MAX_MESSAGE { fail trouble("a message of the bus is too long") }
+    if data.len() < start + body { return .None }
+    if serial == 0 { fail trouble("a message of the bus has no number") }
+
+    r.data = Vec.with_capacity<u8>(start)
+    for i in 0..start { r.data.push(data[i]) }
+    let m = Message { kind: data[1], flags: data[2], serial, big: r.big }
+    while r.at < 16 + fields {
+        r.align(8)?
+        let code = r.byte()?
+        let kind = r.signature()?
+        // Fields that aren't known are ignored, and those that are have one type.
+        let want: str = match code {
+            1 => "o",
+            2 | 3 | 4 | 6 | 7 => "s",
+            5 => "u",
+            8 => "g",
+            _ => "",
+        }
+        if !want.is_empty() && kind != want { fail trouble("a message of the bus has a wrong header") }
+        match code {
+            1 => m.path = r.path()?,
+            2 => m.interface = r.text()?,
+            3 => m.member = r.text()?,
+            4 => m.error = r.text()?,
+            5 => m.reply_to = r.number()?,
+            6 => m.destination = r.text()?,
+            7 => m.sender = r.text()?,
+            8 => m.signature = r.signature()?,
+            _ => {
+                let one: [u8] = std.bytes.of_str(kind)
+                if r.skip(one, 0, 0)? != one.len() { fail trouble("a message of the bus has a wrong header") }
+            },
+        }
+    }
+    if r.at != 16 + fields { fail trouble("a message of the bus has a wrong header") }
+    r.align(8)?
+    for i in start..start + body { m.body.push(data[i]) }
+    .Some((m, start + body))
+}
+
+/// The paths of the sockets in a list of server addresses, in order. Those of other transports are
+/// left out.
+fn socket_paths(addresses: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for one in addresses.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let rest: str = one[5u64..one.len()].clone()
+        for pair in rest.split(",") {
+            if pair.starts_with("path=") { if unescaped(pair[5u64..pair.len()]) is .Some(p) { out.push(p) } }
+        }
+    }
+    out
+}
+
+priv fn unescaped(text: str) -> Option<str> {
+    let from: [u8] = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < from.len() {
+        let b: u8 = from[i]
+        if b == 37 {
+            if i + 2 >= from.len() { return .None }
+            let .Some(high) = hex_digit(from[i + 1]) else { return .None }
+            let .Some(low) = hex_digit(from[i + 2]) else { return .None }
+            out.push_byte(high * 16 + low)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let list = Vec.with_capacity<u8>(out.len())
+    for b in out.view_of() { list.push(b) }
+    utf8(list)
+}
+
+/// `bytes` as text; nothing when they aren't UTF-8.
+fn utf8(move bytes: Vec<u8>) -> Option<str> { try { .Some(std.text.from_utf8(bytes)?) } catch { _ => .None } }
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    .None
+}
+
+/// A connection. The socket goes apart, so that whoever opened it closes it.
+struct Bus {
+    input: std.bytes.Bytes
+    serial: u32
+    /// Signals that came while waiting for something else.
+    signals: Vec<Message>
+}
+
+/// Connects to the session bus of this person.
+fn bus_socket() -> std.os.Fd needs { std.sys.Unix, std.sys.Env } fails { BusError } {
+    let paths = socket_paths(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")
+    if paths.is_empty() {
+        // Where systemd and most systems have it.
+        if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) { if !dir.is_empty() { paths.push("$dir/bus") } }
+        if std.os.current_euid() is .Some(id) { paths.push("/run/user/$id/bus") }
+    }
+    for p in paths {
+        return try { std.sys.Unix.connect(p)? } catch { std.sys.IoError { .. } => continue }
+    }
+    fail trouble("there is no session bus, which is the way to the keyring")
+}
+
+priv fn send(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { BusError } {
+    try { std.sys.Net.send(fd, bytes)? } catch { std.sys.IoError { .. } => fail trouble("the session bus closed the connection") }
+}
+
+priv fn Bus.fill(mut b: Bus, fd: std.os.Fd) needs { std.sys.Net } fails { BusError } {
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut b.input, 65536)? } catch { std.sys.IoError { .. } => 0u64 }
+    if n == 0 { fail trouble("the session bus closed the connection") }
+}
+
+priv fn Bus.take(mut b: Bus, n: u64) {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b.input.view_of()[n..b.input.len()])
+    b.input.zeroize()
+    b.input = rest
+}
+
+/// The authentication protocol with EXTERNAL, where the system itself tells the bus who we are.
+fn Bus.open(fd: std.os.Fd) -> Bus needs { std.sys.Net } fails { BusError } {
+    let .Some(id) = std.os.current_euid() else { fail trouble("this system has no user numbers") }
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    hello.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
+    for b in std.bytes.of_str("$id") { hello.push_hex(b.to_u64(), 2, .Lower) }
+    hello.push_bytes(std.bytes.of_str("\r\n"))
+    send(fd, hello.view_of())?
+
+    let b = Bus { input: std.bytes.Bytes.new(), serial: 0, signals: Vec.new<Message>() }
+    let end: u64 = loop {
+        let at: Option<u64> = .None
+        let have: [u8] = b.input.view_of()
+        for i in 1..have.len() { if have[i - 1] == 13 && have[i] == 10 { at = .Some(i + 1); break } }
+        if at is .Some(n) { break n }
+        if b.input.len() > 16384 { fail trouble("the bus doesn't speak D-Bus") }
+        b.fill(fd)?
+    }
+    let line = std.text.from_utf8_lossy(b.input.view_of()[0..end - 2])
+    if line != "OK" && !line.starts_with("OK ") { fail trouble("the session bus didn't let us in") }
+    b.take(end)
+    send(fd, std.bytes.of_str("BEGIN\r\n"))?
+    let _ = b.call(fd, BUS, BUS_PATH, BUS, "Hello", "", [])?
+    b
+}
+
+/// The next message, waiting for it. Calls from others are answered here.
+priv fn Bus.next(mut b: Bus, fd: std.os.Fd) -> Message needs { std.sys.Net } fails { BusError } {
+    loop {
+        let .Some(found) = decode(b.input.view_of())? else {
+            b.fill(fd)?
+            continue
+        }
+        let (m, size) = found
+        b.take(size)
+        if m.kind == CALL {
+            if m.flags & 1 == 0 {
+                b.serial += 1
+                let no = Message { kind: FAILURE, serial: b.serial, reply_to: m.serial, destination: m.sender.clone(), error: "org.freedesktop.DBus.Error.UnknownMethod" }
+                send(fd, no.encode().view_of())?
+            }
+            continue
+        }
+        return m
+    }
+}
+
+/// Calls a method and waits for its answer. `body` has the arguments, of the types in `signature`.
+fn Bus.call(mut b: Bus, fd: std.os.Fd, to: str, path: str, interface: str, member: str, signature: str, body: [u8]) -> Message needs { std.sys.Net } fails { BusError } {
+    b.serial += 1
+    let serial: u32 = b.serial
+    let m = Message { kind: CALL, serial, path: path.clone(), interface: interface.clone(), member: member.clone(), destination: to.clone(), signature: signature.clone() }
+    for one in body { m.body.push(one) }
+    let bytes = m.encode()
+    send(fd, bytes.view_of())?
+    bytes.zeroize()
+    loop {
+        let got = b.next(fd)?
+        if got.kind == SIGNAL {
+            b.signals.push(got)
+            continue
+        }
+        if got.reply_to != serial || (got.kind != RETURN && got.kind != FAILURE) { continue }
+        if got.kind == RETURN { return got }
+        // An error may bring a text for people.
+        let said: str = if got.signature.starts_with("s") {
+            let r = got.reader()
+            r.text()?
+        } else { "" }
+        fail BusError { name: got.error.clone(), message: if said.is_empty() { got.error.clone() } else { said } }
+    }
+}
+
+/// The next signal, waiting for it.
+fn Bus.signal(mut b: Bus, fd: std.os.Fd) -> Message needs { std.sys.Net } fails { BusError } {
+    if !b.signals.is_empty() {
+        let all = std.mem.replace(mut b.signals, Vec.new<Message>())
+        for i in 1..all.len() { b.signals.push(all[i].clone()) }
+        return all[0].clone()
+    }
+    loop {
+        let m = b.next(fd)?
+        if m.kind == SIGNAL { return m }
+    }
+}

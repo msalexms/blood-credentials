@@ -1,4 +1,4 @@
-/// Passwords in the Windows Credential Manager: store, read and delete.
+/// Passwords kept by the system: the Windows Credential Manager, and the Secret Service on Linux.
 Package {
     name: "credentials"
     version: "0.1.0"
