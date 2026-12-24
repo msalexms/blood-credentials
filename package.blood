@@ -1,0 +1,10 @@
+/// Passwords in the Windows Credential Manager: store, read and delete.
+Package {
+    name: "credentials"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi {
+        symbols: ["CredWriteW", "CredReadW", "CredDeleteW", "CredFree", "LocalAlloc", "LocalFree", "RtlMoveMemory", "GetLastError"]
+        windows: Link { libs: ["advapi32"] }
+    }
+}
