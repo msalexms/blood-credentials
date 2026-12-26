@@ -1,7 +1,7 @@
 /// Passwords kept by the system: the Windows Credential Manager, and the Secret Service on Linux.
 Package {
     name: "credentials"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     ffi: Ffi {
         symbols: ["CredWriteW", "CredReadW", "CredDeleteW", "CredFree", "LocalAlloc", "LocalFree", "RtlMoveMemory", "GetLastError"]

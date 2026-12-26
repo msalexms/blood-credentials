@@ -2,7 +2,7 @@
 
 # blood-credentials
 
-[![CI](https://github.com/msalexms/blood-credentials/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-credentials/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-credentials?color=d3202f)](https://github.com/msalexms/blood-credentials/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-credentials/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-credentials/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-credentials?color=d3202f)](https://github.com/msalexms/blood-credentials/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **Saved passwords for Blood, kept where the system keeps them.**
 
@@ -10,7 +10,7 @@ Save, read and delete secrets in the Credential Manager on Windows and in the de
 Linux. The way to the keyring, D-Bus and the Secret Service API, is written here in Blood. It runs no
 other program and has no dependencies.
 
-Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.1.0`](https://github.com/msalexms/blood-credentials/tree/v0.1.0). Blood is pre-alpha, so expect this library to change with it.
 
 ## Features
 
@@ -25,7 +25,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "credentials", source: .Git { url: "https://github.com/msalexms/blood-credentials", tag: "v0.1.0" }, caps: [.Net, .Env, .Random], allow_ffi: true }
+    Dep { name: "credentials", source: .Git { url: "https://github.com/msalexms/blood-credentials", tag: "v0.1.1" }, caps: [.Net, .Env, .Random], allow_ffi: true }
 ]
 ```
 
