@@ -29,13 +29,7 @@ deps: [
 ]
 ```
 
-Your own package also has to declare that it uses FFI, or `provide` of `WinCredSys` is refused:
-
-```blood
-ffi: Ffi {}
-```
-
-Then run `blood pkg lock`.
+Then run `blood pkg lock`. `provide` `WinCredSys` in `main`, and name it in the `needs` of the functions that use it.
 
 ## Quick start
 
